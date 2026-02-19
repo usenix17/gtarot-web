@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Tarot Reading</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Cinzel:wght@400;700&family=Cormorant+Garamond:ital,wght@0,400;0,600;1,400&display=swap');
+
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  body {
+    background: #0a0a0f;
+    color: #d4c5a9;
+    font-family: 'Cormorant Garamond', Georgia, serif;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  header {
+    text-align: center;
+    padding: 3rem 1rem 1rem;
+  }
+
+  h1 {
+    font-family: 'Cinzel', serif;
+    font-size: 2.5rem;
+    color: #c9a84c;
+    letter-spacing: 0.15em;
+    text-transform: uppercase;
+  }
+
+  h1 span {
+    display: block;
+    font-size: 0.9rem;
+    letter-spacing: 0.3em;
+    color: #8a7a5a;
+    margin-top: 0.5rem;
+    font-weight: 400;
+  }
+
+  .container {
+    max-width: 900px;
+    width: 100%;
+    padding: 0 1.5rem 3rem;
+  }
+
+  #draw-btn, #reset-btn {
+    display: block;
+    margin: 2rem auto;
+    padding: 0.9rem 2.5rem;
+    font-family: 'Cinzel', serif;
+    font-size: 1.1rem;
+    letter-spacing: 0.1em;
+    color: #c9a84c;
+    background: transparent;
+    border: 1px solid #c9a84c;
+    cursor: pointer;
+    transition: all 0.3s ease;
+  }
+
+  #draw-btn:hover, #reset-btn:hover {
+    background: #c9a84c;
+    color: #0a0a0f;
+  }
+
+  #draw-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  #draw-btn:disabled:hover {
+    background: transparent;
+    color: #c9a84c;
+  }
+
+  #spread {
+    text-align: center;
+    margin: 2rem 0;
+  }
+
+  #spread img {
+    max-width: 100%;
+    height: auto;
+    border: 1px solid #2a2520;
+    box-shadow: 0 0 40px rgba(201, 168, 76, 0.08);
+  }
+
+  #card-names {
+    text-align: center;
+    margin: 1.5rem 0;
+    font-size: 1.2rem;
+    letter-spacing: 0.05em;
+  }
+
+  #card-names span {
+    display: inline-block;
+    margin: 0 1rem;
+    color: #c9a84c;
+  }
+
+  #card-names .reversed {
+    font-style: italic;
+    color: #a0522d;
+  }
+
+  .separator {
+    text-align: center;
+    margin: 2rem 0;
+    color: #3a3020;
+    letter-spacing: 0.5em;
+    font-size: 0.8rem;
+  }
+
+  #analysis {
+    font-size: 1.15rem;
+    line-height: 1.9;
+    color: #c8b88a;
+    min-height: 2rem;
+  }
+
+  #analysis h1, #analysis h2, #analysis h3, #analysis h4 {
+    font-family: 'Cinzel', serif;
+    color: #c9a84c;
+    margin: 1.5rem 0 0.5rem;
+  }
+
+  #analysis h2 { font-size: 1.4rem; }
+  #analysis h3 { font-size: 1.2rem; }
+
+  #analysis p {
+    margin: 0.8rem 0;
+  }
+
+  #analysis strong {
+    color: #c9a84c;
+  }
+
+  #analysis em {
+    color: #d4c5a9;
+  }
+
+  #analysis ul, #analysis ol {
+    margin: 0.5rem 0 0.5rem 1.5rem;
+  }
+
+  #analysis li {
+    margin: 0.3rem 0;
+  }
+
+  #analysis hr {
+    border: none;
+    border-top: 1px solid #2a2520;
+    margin: 1.5rem 0;
+  }
+
+  #analysis.streaming::after {
+    content: '\2588';
+    animation: blink 0.8s step-end infinite;
+    color: #c9a84c;
+  }
+
+  @keyframes blink {
+    50% { opacity: 0; }
+  }
+
+  #reset-btn {
+    display: none;
+  }
+
+  .hidden { display: none !important; }
+
+  #loading {
+    text-align: center;
+    font-size: 1rem;
+    color: #8a7a5a;
+    letter-spacing: 0.1em;
+  }
+
+  #loading .dots::after {
+    content: '';
+    animation: dots 1.5s steps(4, end) infinite;
+  }
+
+  @keyframes dots {
+    0% { content: ''; }
+    25% { content: '.'; }
+    50% { content: '..'; }
+    75% { content: '...'; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Tarot<span>A Jungian Reading</span></h1>
+</header>
+
+<div class="container">
+  <button id="draw-btn">Draw Three Cards</button>
+  <div id="loading" class="hidden">Shuffling the deck<span class="dots"></span></div>
+
+  <div id="spread" class="hidden"></div>
+  <div id="card-names" class="hidden"></div>
+
+  <div class="separator hidden" id="sep">&#x2726; &#x2726; &#x2726;</div>
+
+  <div id="analysis" class="hidden"></div>
+
+  <button id="reset-btn">Draw Again</button>
+</div>
+
+<script>
+function renderMarkdown(text) {
+  let html = text
+    // Escape HTML
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+
+  // Headings (#### before ### before ## before #)
+  html = html.replace(/^#### (.+)$/gm, '<h4>$1</h4>');
+  html = html.replace(/^### (.+)$/gm, '<h3>$1</h3>');
+  html = html.replace(/^## (.+)$/gm, '<h2>$1</h2>');
+  html = html.replace(/^# (.+)$/gm, '<h1>$1</h1>');
+
+  // Horizontal rules
+  html = html.replace(/^---$/gm, '<hr>');
+
+  // Bold and italic
+  html = html.replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>');
+  html = html.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+  html = html.replace(/\*(.+?)\*/g, '<em>$1</em>');
+
+  // Unordered lists
+  html = html.replace(/^[\*\-] (.+)$/gm, '<li>$1</li>');
+  html = html.replace(/((?:<li>.*<\/li>\n?)+)/g, '<ul>$1</ul>');
+
+  // Ordered lists
+  html = html.replace(/^\d+\. (.+)$/gm, '<li>$1</li>');
+
+  // Paragraphs: split on double newlines
+  html = html.split(/\n{2,}/).map(block => {
+    block = block.trim();
+    if (!block) return '';
+    if (/^<[huo]|^<li|^<hr/.test(block)) return block;
+    return '<p>' + block.replace(/\n/g, '<br>') + '</p>';
+  }).join('\n');
+
+  return html;
+}
+
+const drawBtn = document.getElementById('draw-btn');
+const resetBtn = document.getElementById('reset-btn');
+const loading = document.getElementById('loading');
+const spreadDiv = document.getElementById('spread');
+const cardNamesDiv = document.getElementById('card-names');
+const sep = document.getElementById('sep');
+const analysis = document.getElementById('analysis');
+
+drawBtn.addEventListener('click', async () => {
+  drawBtn.disabled = true;
+  loading.classList.remove('hidden');
+
+  // Reset previous state
+  spreadDiv.classList.add('hidden');
+  spreadDiv.innerHTML = '';
+  cardNamesDiv.classList.add('hidden');
+  cardNamesDiv.innerHTML = '';
+  sep.classList.add('hidden');
+  analysis.classList.add('hidden');
+  analysis.textContent = '';
+  resetBtn.style.display = 'none';
+
+  try {
+    const resp = await fetch('/api/draw', { method: 'POST' });
+    if (!resp.ok) throw new Error('Draw failed');
+    const data = await resp.json();
+
+    loading.classList.add('hidden');
+
+    // Show spread image
+    const img = document.createElement('img');
+    img.src = '/api/spread?id=' + data.id;
+    img.alt = 'Tarot spread';
+    spreadDiv.appendChild(img);
+    spreadDiv.classList.remove('hidden');
+
+    // Show card names
+    data.cards.forEach((card, i) => {
+      const span = document.createElement('span');
+      let name = card.name.replace(/_/g, ' ');
+      name = name.replace(/\b\w/g, c => c.toUpperCase());
+      if (card.reversed) {
+        name += ' (Reversed)';
+        span.className = 'reversed';
+      }
+      if (i > 0) {
+        const divider = document.createElement('span');
+        divider.textContent = '\u2022';
+        divider.style.color = '#3a3020';
+        cardNamesDiv.appendChild(divider);
+      }
+      span.textContent = name;
+      cardNamesDiv.appendChild(span);
+    });
+    cardNamesDiv.classList.remove('hidden');
+
+    // Stream interpretation via fetch (so we can see HTTP errors)
+    sep.classList.remove('hidden');
+    analysis.classList.remove('hidden');
+    analysis.classList.add('streaming');
+
+    const streamResp = await fetch('/api/interpret?id=' + data.id);
+    if (!streamResp.ok) {
+      const errText = await streamResp.text();
+      analysis.classList.remove('streaming');
+      analysis.textContent = 'Oracle error: ' + errText;
+      resetBtn.style.display = 'block';
+      drawBtn.disabled = false;
+      return;
+    }
+
+    const reader = streamResp.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    let rawText = '';
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+
+      const lines = buf.split('\n');
+      buf = lines.pop(); // keep incomplete line in buffer
+
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) continue;
+        const payload = line.slice(6);
+        if (payload === '[DONE]') continue;
+        try {
+          const text = JSON.parse(payload);
+          rawText += text;
+          analysis.innerHTML = renderMarkdown(rawText);
+        } catch (e) {}
+      }
+    }
+
+    analysis.classList.remove('streaming');
+    resetBtn.style.display = 'block';
+    drawBtn.disabled = false;
+
+  } catch (err) {
+    loading.classList.add('hidden');
+    drawBtn.disabled = false;
+    alert('Failed to draw cards: ' + err.message);
+  }
+});
+
+resetBtn.addEventListener('click', () => {
+  drawBtn.click();
+});
+</script>
+</body>
+</html>
