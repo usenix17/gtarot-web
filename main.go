@@ -40,7 +40,14 @@ type drawResponse struct {
 
 func main() {
 	port := flag.String("port", "8080", "HTTP server port")
-	model := flag.String("model", "gemma-3-4b-it", "Gemini model name")
+	// Default model is overridable via GEMINI_MODEL env (or -model flag), so a
+	// future model retirement is a config change, not a rebuild. gemma-3-4b-it
+	// was retired by Google (404); gemini-2.5-flash is the current default.
+	defaultModel := os.Getenv("GEMINI_MODEL")
+	if defaultModel == "" {
+		defaultModel = "gemini-2.5-flash"
+	}
+	model := flag.String("model", defaultModel, "Gemini model name (env: GEMINI_MODEL)")
 	flag.Parse()
 
 	apiKey := os.Getenv("GEMINI_API_KEY")
