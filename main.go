@@ -1,53 +1,61 @@
 package main
 
 import (
-	"bufio"
+	"embed"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
-	"sync"
+	"time"
+
+	"golang.org/x/time/rate"
 )
 
-// spread store keeps generated spreads in memory keyed by ID
-var (
-	spreads   = make(map[string]*reading)
-	spreadsMu sync.RWMutex
-	idCounter int
-	idMu      sync.Mutex
-)
+//go:embed static
+var staticFS embed.FS
 
-type reading struct {
-	Cards     []Card
-	SpreadPNG []byte
+// config holds runtime settings; each flag falls back to an env var.
+type config struct {
+	port       string
+	model      string
+	reversals  bool
+	trustProxy bool
 }
 
-func nextID() string {
-	idMu.Lock()
-	defer idMu.Unlock()
-	idCounter++
-	return fmt.Sprintf("%d", idCounter)
-}
-
-// drawResponse is the JSON returned by POST /api/draw
+// drawResponse is the JSON returned by POST /api/draw. Spread is the encoded
+// card list the client passes back to /api/spread and /api/interpret.
 type drawResponse struct {
-	ID    string `json:"id"`
-	Cards []Card `json:"cards"`
+	Spread string `json:"spread"`
+	Cards  []Card `json:"cards"`
+}
+
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func envBool(key string) bool {
+	v, _ := strconv.ParseBool(os.Getenv(key))
+	return v
 }
 
 func main() {
-	port := flag.String("port", "8080", "HTTP server port")
-	// Default model is overridable via GEMINI_MODEL env (or -model flag), so a
-	// future model retirement is a config change, not a rebuild. gemma-3-4b-it
-	// was retired by Google (404); gemini-2.5-flash is the current default.
-	defaultModel := os.Getenv("GEMINI_MODEL")
-	if defaultModel == "" {
-		defaultModel = "gemini-2.5-flash"
-	}
-	model := flag.String("model", defaultModel, "Gemini model name (env: GEMINI_MODEL)")
+	var cfg config
+	flag.StringVar(&cfg.port, "port", envOr("PORT", "8080"), "HTTP server port (env: PORT)")
+	// Model is config, not code, so a Google model retirement needs no rebuild.
+	flag.StringVar(&cfg.model, "model", envOr("GEMINI_MODEL", "gemini-2.5-flash"),
+		"Gemini model name (env: GEMINI_MODEL)")
+	flag.BoolVar(&cfg.reversals, "reversals", envBool("REVERSALS"),
+		"allow reversed cards (env: REVERSALS)")
+	flag.BoolVar(&cfg.trustProxy, "trust-proxy", envBool("TRUST_PROXY"),
+		"use X-Forwarded-For for client IPs (env: TRUST_PROXY)")
 	flag.Parse()
 
 	apiKey := os.Getenv("GEMINI_API_KEY")
@@ -55,146 +63,136 @@ func main() {
 		log.Fatal("GEMINI_API_KEY environment variable is required")
 	}
 
-	http.Handle("/", http.FileServer(http.Dir("static")))
+	srv := &http.Server{
+		Addr:              ":" + cfg.port,
+		Handler:           newHandler(cfg, newGemini(cfg.model, apiKey)),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		// Long enough for a full streamed reading, but still bounded.
+		WriteTimeout: geminiTimeout + 30*time.Second,
+		IdleTimeout:  2 * time.Minute,
+	}
 
-	http.HandleFunc("/api/draw", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
+	log.Printf("Starting tarot web server on :%s", cfg.port)
+	log.Printf("Using Gemini model: %s (reversals=%t, trust-proxy=%t)",
+		cfg.model, cfg.reversals, cfg.trustProxy)
+	log.Fatal(srv.ListenAndServe())
+}
 
-		cards, err := drawRandomCards(3, false)
+// newHandler wires routes and per-IP rate limits.
+func newHandler(cfg config, gem *gemini) http.Handler {
+	// Readings cost Gemini quota, so they get a much tighter budget.
+	readLimit := newIPLimiter(rate.Every(10*time.Second), 3)
+	drawLimit := newIPLimiter(rate.Every(2*time.Second), 20)
+	readLimit.pruneEvery(time.Minute)
+	drawLimit.pruneEvery(time.Minute)
+
+	static, err := fs.Sub(staticFS, "static")
+	if err != nil {
+		panic(err)
+	}
+
+	mux := http.NewServeMux()
+	mux.Handle("GET /", http.FileServerFS(static))
+	mux.HandleFunc("POST /api/draw", drawLimit.middleware(cfg.trustProxy, handleDraw(cfg.reversals)))
+	mux.HandleFunc("GET /api/spread", drawLimit.middleware(cfg.trustProxy, handleSpread))
+	mux.HandleFunc("GET /api/interpret", readLimit.middleware(cfg.trustProxy, handleInterpret(gem)))
+	return mux
+}
+
+func handleDraw(reversals bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		cards, err := drawRandomCards(spreadSize, reversals)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			log.Printf("draw: %v", err)
+			http.Error(w, "could not draw cards", http.StatusInternalServerError)
 			return
 		}
-
-		spreadPNG, err := renderSpread(cards)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-
-		id := nextID()
-		spreadsMu.Lock()
-		spreads[id] = &reading{Cards: cards, SpreadPNG: spreadPNG}
-		spreadsMu.Unlock()
-
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(drawResponse{ID: id, Cards: cards})
-	})
-
-	http.HandleFunc("/api/spread", func(w http.ResponseWriter, r *http.Request) {
-		id := r.URL.Query().Get("id")
-		spreadsMu.RLock()
-		rd, ok := spreads[id]
-		spreadsMu.RUnlock()
-		if !ok {
-			http.Error(w, "not found", http.StatusNotFound)
-			return
+		if err := json.NewEncoder(w).Encode(drawResponse{Spread: encodeCards(cards), Cards: cards}); err != nil {
+			log.Printf("draw: encode response: %v", err)
 		}
+	}
+}
 
-		w.Header().Set("Content-Type", "image/png")
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Write(rd.SpreadPNG)
-	})
+func handleSpread(w http.ResponseWriter, r *http.Request) {
+	cards, err := parseCards(r.URL.Query().Get("cards"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	img, err := renderSpread(cards)
+	if err != nil {
+		log.Printf("spread: %v", err)
+		http.Error(w, "could not render spread", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "image/jpeg")
+	// The image depends only on the query, so it can be cached forever.
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	if _, err := w.Write(img); err != nil {
+		log.Printf("spread: write: %v", err)
+	}
+}
 
-	http.HandleFunc("/api/interpret", func(w http.ResponseWriter, r *http.Request) {
-		id := r.URL.Query().Get("id")
-		spreadsMu.RLock()
-		rd, ok := spreads[id]
-		spreadsMu.RUnlock()
-		if !ok {
-			http.Error(w, "not found", http.StatusNotFound)
-			return
-		}
+func buildPrompt(cards []Card) string {
+	cardList := make([]string, len(cards))
+	for i, card := range cards {
+		cardList[i] = fmt.Sprintf("%d. %s", i+1, formatCardName(card))
+	}
+	return promptText + "\n\nThe querent has drawn the following three cards in this order:\n" +
+		strings.Join(cardList, "\n") + "\n\nPlease provide your interpretation."
+}
 
-		// Build the prompt with card info
-		var cardList []string
-		for i, card := range rd.Cards {
-			cardList = append(cardList, fmt.Sprintf("%d. %s", i+1, formatCardName(card)))
-		}
-		userPrompt := promptText + "\n\nThe querent has drawn the following three cards in this order:\n" + strings.Join(cardList, "\n") + "\n\nPlease provide your interpretation."
-
-		// Call Gemini streaming API
-		geminiURL := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:streamGenerateContent?alt=sse&key=%s", *model, apiKey)
-
-		geminiReq := map[string]interface{}{
-			"contents": []map[string]interface{}{
-				{
-					"parts": []map[string]string{
-						{"text": userPrompt},
-					},
-				},
-			},
-		}
-		reqBody, _ := json.Marshal(geminiReq)
-
-		resp, err := http.Post(geminiURL, "application/json", strings.NewReader(string(reqBody)))
+func handleInterpret(gem *gemini) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		cards, err := parseCards(r.URL.Query().Get("cards"))
 		if err != nil {
-			http.Error(w, "gemini error: "+err.Error(), http.StatusBadGateway)
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			var errBody map[string]interface{}
-			json.NewDecoder(resp.Body).Decode(&errBody)
-			errMsg, _ := json.Marshal(errBody)
-			http.Error(w, "gemini API error: "+string(errMsg), http.StatusBadGateway)
-			return
-		}
-
-		// Set up SSE
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Connection", "keep-alive")
-
 		flusher, ok := w.(http.Flusher)
 		if !ok {
 			http.Error(w, "streaming not supported", http.StatusInternalServerError)
 			return
 		}
 
-		// Gemini SSE stream: each line is "data: {json}\n\n"
-		scanner := bufio.NewScanner(resp.Body)
-		for scanner.Scan() {
-			line := scanner.Text()
-			if !strings.HasPrefix(line, "data: ") {
-				continue
-			}
-			jsonData := strings.TrimPrefix(line, "data: ")
+		body, err := gem.open(r.Context(), buildPrompt(cards))
+		if err != nil {
+			// Details stay in the server log; the client gets a generic message.
+			log.Printf("interpret: %v", err)
+			http.Error(w, "the oracle is unavailable right now, please try again later",
+				http.StatusBadGateway)
+			return
+		}
+		defer body.Close()
 
-			var geminiResp struct {
-				Candidates []struct {
-					Content struct {
-						Parts []struct {
-							Text string `json:"text"`
-						} `json:"parts"`
-					} `json:"content"`
-					FinishReason string `json:"finishReason"`
-				} `json:"candidates"`
-			}
-			if err := json.Unmarshal([]byte(jsonData), &geminiResp); err != nil {
-				continue
-			}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
 
-			for _, candidate := range geminiResp.Candidates {
-				for _, part := range candidate.Content.Parts {
-					if part.Text != "" {
-						data, _ := json.Marshal(part.Text)
-						fmt.Fprintf(w, "data: %s\n\n", data)
-						flusher.Flush()
-					}
-				}
+		err = readStream(body, func(text string) error {
+			data, err := json.Marshal(text)
+			if err != nil {
+				return err
 			}
+			if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
+				return err
+			}
+			flusher.Flush()
+			return nil
+		})
+		if err != nil {
+			if r.Context().Err() != nil {
+				return // client went away; nothing left to tell it
+			}
+			log.Printf("interpret: stream: %v", err)
+			msg, _ := json.Marshal("the reading was interrupted, please try again")
+			fmt.Fprintf(w, "event: error\ndata: %s\n\n", msg)
+			flusher.Flush()
+			return
 		}
 
-		fmt.Fprintf(w, "data: [DONE]\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
 		flusher.Flush()
-	})
-
-	log.Printf("Starting tarot web server on :%s", *port)
-	log.Printf("Using Gemini model: %s", *model)
-	log.Fatal(http.ListenAndServe(":"+*port, nil))
+	}
 }

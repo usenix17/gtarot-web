@@ -276,14 +276,14 @@ drawBtn.addEventListener('click', async () => {
 
   try {
     const resp = await fetch('/api/draw', { method: 'POST' });
-    if (!resp.ok) throw new Error('Draw failed');
+    if (!resp.ok) throw new Error((await resp.text()) || 'Draw failed');
     const data = await resp.json();
 
     loading.classList.add('hidden');
 
     // Show spread image
     const img = document.createElement('img');
-    img.src = '/api/spread?id=' + data.id;
+    img.src = '/api/spread?cards=' + encodeURIComponent(data.spread);
     img.alt = 'Tarot spread';
     spreadDiv.appendChild(img);
     spreadDiv.classList.remove('hidden');
@@ -313,7 +313,7 @@ drawBtn.addEventListener('click', async () => {
     analysis.classList.remove('hidden');
     analysis.classList.add('streaming');
 
-    const streamResp = await fetch('/api/interpret?id=' + data.id);
+    const streamResp = await fetch('/api/interpret?cards=' + encodeURIComponent(data.spread));
     if (!streamResp.ok) {
       const errText = await streamResp.text();
       analysis.classList.remove('streaming');
@@ -327,6 +327,7 @@ drawBtn.addEventListener('click', async () => {
     const decoder = new TextDecoder();
     let buf = '';
     let rawText = '';
+    let eventName = '';
 
     while (true) {
       const { done, value } = await reader.read();
@@ -337,12 +338,14 @@ drawBtn.addEventListener('click', async () => {
       buf = lines.pop(); // keep incomplete line in buffer
 
       for (const line of lines) {
+        if (line === '') { eventName = ''; continue; }
+        if (line.startsWith('event: ')) { eventName = line.slice(7); continue; }
         if (!line.startsWith('data: ')) continue;
         const payload = line.slice(6);
         if (payload === '[DONE]') continue;
         try {
           const text = JSON.parse(payload);
-          rawText += text;
+          rawText += eventName === 'error' ? '\n\n*' + text + '*' : text;
           analysis.innerHTML = renderMarkdown(rawText);
         } catch (e) {}
       }
